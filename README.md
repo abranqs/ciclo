@@ -49,7 +49,8 @@ Campo embaixo do mapa, na 4ª página. Ocupa duas linhas de altura. Mostra o per
 1. No relógio, ligue a **transmissão de frequência cardíaca** (Heart rate broadcast / Compartilhar FC).
 2. No Ciclo: Sensores → Frequência cardíaca → **Conectar** → escolha o relógio na lista. Se ele não aparecer, desligue e ligue a transmissão de novo, com o relógio perto do celular.
 3. O app solta o relógio sozinho ao encerrar o pedal, ou ao sair dele parado, para não atrapalhar a sincronização com o Zepp.
-4. Se você abriu um treino no relógio só para transmitir a FC, **descarte** essa atividade no relógio, para não duplicar o pedal.
+4. Se a FC não aparecer, abra Sensores: embaixo de Frequência cardíaca há um diário da conexão (relógio escolhido, serviços que ele mostrou, 1ª leitura). Sem leitura em 8 s o app pede de novo; aos 20 s avisa. O diário vai junto com o pedal para o treino-ia.
+5. Se você abriu um treino no relógio só para transmitir a FC, **descarte** essa atividade no relógio, para não duplicar o pedal.
 
 Uma cinta peitoral Bluetooth mede melhor no ciclismo: o sensor de pulso sofre com a vibração e com a pegada no guidão.
 

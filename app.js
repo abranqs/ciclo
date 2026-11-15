@@ -10,7 +10,7 @@
  */
 "use strict";
 
-const VERSAO = "1.5.0";
+const VERSAO = "1.5.1";
 
 /* Pontos de extensao: rotas.js, treinos.js, sync.js e estrada.js se penduram aqui. */
 const EXT = { tick: [], volta: [], iniciar: [], encerrar: [], paginas: [], menu: [] };
@@ -64,7 +64,8 @@ function salvarCfg() { try { localStorage.setItem("ciclo_cfg", JSON.stringify(cf
 
 const S = {
   // rec: reconexao em curso { n, tm }; caiu: desistiu de reconectar (sem pedal); vez: invalida tentativa antiga
-  hr: { dev: null, conn: false, val: null, t: 0, bat: null, want: false, name: "", rec: null, caiu: false, vez: 0, mudo: 0 },
+  hr: { dev: null, conn: false, val: null, t: 0, bat: null, want: false, name: "", rec: null, caiu: false, vez: 0, mudo: 0,
+        diag: [], nLeit: 0, cutuque: null },
   cad: { dev: null, conn: false, val: 0, tVal: 0, t: 0, bat: null, want: false, name: "", rec: null, caiu: false, vez: 0,
          lastRevs: null, lastTime: null, hasCrank: false },
   whl: { has: false, speed: 0, tVal: 0, lastRevs: null, lastTime: null },
@@ -245,35 +246,65 @@ async function conectar(tipo) {
       filters: filtros, optionalServices: [BLE[tipo].svc, "battery_service"],
     });
     pararRec(tipo);
+    if (tipo === "hr") { S.hr.diag = []; S.hr.nLeit = 0; diagFc("escolhido: " + (dev.name || "sem nome")); }
     s.dev = dev; s.want = false; s.caiu = false; s.name = dev.name || "sensor";
     dev.addEventListener("gattserverdisconnected", () => { if (s.dev === dev) desconectou(tipo); });
     await abrirGatt(tipo);
     s.want = true;            // so depois de conectar: falha na primeira conexao nao dispara reconexao
     toast(BLE[tipo].nome + " conectada: " + s.name);
   } catch (e) {
+    if (tipo === "hr" && e && e.name !== "NotFoundError") diagFc("falhou: " + (e.message || e));
     if (s.dev && !s.conn) esquecer(tipo);
     if (e && e.name !== "NotFoundError") toast("Não conectou: " + (e.message || e), 5000);
   }
   render();
 }
 
+/* Diario da conexao de FC: aparece em Sensores e vai junto com o pedal para o
+ * treino-ia, para saber em que passo o relogio parou de entregar a FC. */
+function diagFc(msg) {
+  const d = S.hr.diag;
+  d.push(new Date().toTimeString().slice(0, 8) + " " + msg);
+  if (d.length > 25) d.splice(0, d.length - 25);
+  renderSensores();
+}
+const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+const UUID_FC = "0000180d-0000-1000-8000-00805f9b34fb";
+
 async function abrirGatt(tipo) {
-  const s = S[tipo], dev = s.dev, vez = ++s.vez;
+  const s = S[tipo], dev = s.dev, vez = ++s.vez, fc = tipo === "hr";
   // tentativa vencida (passou do prazo, ou o sensor foi esquecido no meio) nao pode marcar "conectado"
   const vale = () => { if (s.dev !== dev || s.vez !== vez) throw new Error("tentativa cancelada"); };
-  const srv = await dev.gatt.connect(); vale();
+  let srv = await dev.gatt.connect(); vale();
+  if (fc) diagFc("ligado ao " + (dev.name || "sensor"));
   let svc;
   try { svc = await srv.getPrimaryService(BLE[tipo].svc); }
   catch (e) {
+    if (!fc) { try { srv.disconnect(); } catch {} throw e; }
+    // O Android guarda a lista de servicos do relogio da hora do emparelhamento
+    // com o Zepp, quando a transmissao estava desligada. Uma reconexao depois de
+    // uma pausa costuma trazer a lista nova; se nem assim aparecer, mostra o que veio.
+    diagFc("serviço de FC não veio na 1ª leitura; tentando de novo");
     try { srv.disconnect(); } catch {}
-    if (tipo === "hr") throw new Error("o relógio não está transmitindo FC. Ligue a transmissão de frequência cardíaca no relógio e tente de novo");
-    throw e;
+    await espera(1500); vale();
+    srv = await dev.gatt.connect(); vale();
+    let lista = [];
+    try { lista = (await srv.getPrimaryServices()).map((x) => x.uuid); } catch {}
+    vale();
+    diagFc("serviços do relógio: " + (lista.length ? lista.map((u) => u.slice(4, 8)).join(", ") : "nenhum"));
+    try { svc = await srv.getPrimaryService(BLE[tipo].svc); }
+    catch {
+      try { srv.disconnect(); } catch {}
+      throw new Error(lista.includes(UUID_FC) ? "o relógio recusou a FC; desligue e ligue a transmissão e tente de novo"
+        : "o relógio não está transmitindo FC. Ligue a transmissão de frequência cardíaca no relógio e tente de novo");
+    }
   }
   vale();
   const ch = await svc.getCharacteristic(BLE[tipo].ch);
+  ch.addEventListener("characteristicvaluechanged", fc ? aoFc : aoCsc);
   await ch.startNotifications(); vale();
-  ch.addEventListener("characteristicvaluechanged", tipo === "hr" ? aoFc : aoCsc);
   s.conn = true; s.caiu = false;
+  if (fc) { diagFc("pedido de leituras aceito"); vigiarLeituras(ch, dev, vez); }
   try {
     const b = await srv.getPrimaryService("battery_service");
     const bc = await b.getCharacteristic("battery_level");
@@ -300,6 +331,7 @@ function pararRec(tipo) { const s = S[tipo]; if (s.rec) clearTimeout(s.rec.tm); 
 function desconectou(tipo) {
   const s = S[tipo];
   s.conn = false;
+  if (tipo === "hr") { clearTimeout(s.cutuque); diagFc("conexão caiu"); }
   if (!s.want || s.rec) { render(); return; }       // ele mesmo desligou, ou ja esta reconectando: sem segundo aviso
   s.caiu = false;
   s.rec = { n: 0, tm: null };
@@ -355,15 +387,39 @@ function estadoSensor(tipo) {
 function esquecer(tipo) {
   const s = S[tipo];
   s.want = false; pararRec(tipo); s.vez++;
+  if (tipo === "hr") clearTimeout(s.cutuque);
   try { s.dev && s.dev.gatt.disconnect(); } catch {}
   s.dev = null; s.conn = false; s.bat = null; s.name = ""; s.caiu = false;
   render();
 }
 
 function aoFc(e) {
-  const v = e.target.value, f = v.getUint8(0);
-  const hr = f & 1 ? v.getUint16(1, true) : v.getUint8(1);
-  if (hr > 25 && hr < 240) { S.hr.val = hr; S.hr.t = agora(); }
+  const v = e.target.value;
+  if (!v || v.byteLength < 2) return;
+  const f = v.getUint8(0);
+  const hr = f & 1 && v.byteLength >= 3 ? v.getUint16(1, true) : v.getUint8(1);
+  const s = S.hr;
+  if (++s.nLeit === 1) diagFc("1ª leitura: " + hr + " bpm");
+  if (hr > 25 && hr < 240) { s.val = hr; s.t = agora(); }
+  else if (s.nLeit <= 3) diagFc("leitura fora da faixa: " + hr + " (relógio sem contato com o pulso?)");
+}
+
+/* Conectou, mas o relogio nao manda nada: alguns Zepp so comecam a mandar depois
+ * de um segundo pedido. Aos 8 s sem leitura, pede de novo; aos 20 s, avisa. */
+function vigiarLeituras(ch, dev, vez) {
+  const s = S.hr, n0 = s.nLeit, ok = () => s.dev === dev && s.vez === vez && s.conn;
+  clearTimeout(s.cutuque);
+  s.cutuque = setTimeout(async () => {
+    if (!ok() || s.nLeit > n0) return;
+    diagFc("8 s sem leitura; pedindo de novo");
+    try { await ch.stopNotifications(); } catch {}
+    try { await ch.startNotifications(); } catch (e) { diagFc("novo pedido falhou: " + (e.message || e)); }
+    s.cutuque = setTimeout(() => {
+      if (!ok() || s.nLeit > n0) return;
+      diagFc("20 s sem leitura: o relógio aceitou a conexão mas não manda a FC");
+      toast("O relógio conectou mas não manda FC. No relógio, desligue e ligue a transmissão de FC (com um treino aberto) e toque em FC de novo.", 8000);
+    }, 12000);
+  }, 8000);
 }
 
 function aoCsc(e) {
@@ -1108,6 +1164,8 @@ function renderSensores() {
                                   : hr.rec ? "reconectando " + hr.name + "… (tentativa " + (hr.rec.n + 1) + ")" : hr.caiu ? hr.name + " não reconectou"
                                   : DEMO ? "simulada" : "desconectado";
   $("#bHr").textContent = hr.caiu ? "Tentar de novo" : hr.dev ? "Desconectar" : "Conectar";
+  const dHr = $("#dHr");
+  if (dHr) { dHr.style.display = hr.diag.length ? "block" : "none"; dHr.textContent = hr.diag.join("\n"); }
   $("#sCad").textContent = cad.conn ? cad.name + (cad.hasCrank ? " · " + (cadAtual() ?? 0) + " rpm" : "") + (S.whl.has ? " · roda " + fmtKmh(S.whl.speed) + " km/h" : "") + (cad.bat != null ? " · bateria " + cad.bat + "%" : "")
                                     : cad.rec ? "reconectando " + cad.name + "… (tentativa " + (cad.rec.n + 1) + ")" : cad.caiu ? cad.name + " não reconectou"
                                     : DEMO ? "simulada" : "desconectado";

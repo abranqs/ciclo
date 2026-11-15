@@ -200,7 +200,8 @@ async function montarPacotePedal(r = R) {
     v.push(perto && s.v != null ? Math.round(s.v * 10) / 10 : null);
   }
   return { tipo: "pedal", id: "ciclo-" + r.id, inicio_ms: ini, fim_ms: fim, passo_s: passo,
-           dist_m: Math.round(r.dist), cad, fc, v, versao: VERSAO };
+           dist_m: Math.round(r.dist), cad, fc, v, versao: VERSAO,
+           fc_diag: (typeof S !== "undefined" && S.hr.diag.length ? S.hr.diag.slice() : undefined) };
 }
 
 /* O Resumo e um <dialog> modal: o toast ficava ATRAS dele (camada de topo do

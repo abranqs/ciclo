@@ -10,7 +10,7 @@
  */
 "use strict";
 
-const VERSAO = "1.5.1";
+const VERSAO = "1.5.2";
 
 /* Pontos de extensao: rotas.js, treinos.js, sync.js e estrada.js se penduram aqui. */
 const EXT = { tick: [], volta: [], iniciar: [], encerrar: [], paginas: [], menu: [] };
@@ -249,13 +249,20 @@ async function conectar(tipo) {
     if (tipo === "hr") { S.hr.diag = []; S.hr.nLeit = 0; diagFc("escolhido: " + (dev.name || "sem nome")); }
     s.dev = dev; s.want = false; s.caiu = false; s.name = dev.name || "sensor";
     dev.addEventListener("gattserverdisconnected", () => { if (s.dev === dev) desconectou(tipo); });
-    await abrirGatt(tipo);
+    await comPrazo(abrirGatt(tipo), PRAZO_1A);      // sem prazo, um relogio mudo deixava o app esperando o pedal inteiro
     s.want = true;            // so depois de conectar: falha na primeira conexao nao dispara reconexao
     toast(BLE[tipo].nome + " conectada: " + s.name);
   } catch (e) {
     if (tipo === "hr" && e && e.name !== "NotFoundError") diagFc("falhou: " + (e.message || e));
     if (s.dev && !s.conn) esquecer(tipo);
-    if (e && e.name !== "NotFoundError") toast("Não conectou: " + (e.message || e), 5000);
+    if (e && e.name !== "NotFoundError") {
+      const msg = e.message === "sem resposta"
+        ? (tipo === "hr" ? "o relógio não respondeu. Ligue a transmissão de frequência cardíaca no relógio (com o treino aberto) e toque em FC de novo"
+                         : "o sensor não respondeu. Se ele estiver pareado com o relógio, só um dos dois consegue ler: tire do relógio ou use a cadência de lá")
+        : (e.message || e);
+      beep(392, 220, 2);
+      toast("Não conectou: " + msg, 9000);
+    }
   }
   render();
 }
@@ -275,10 +282,16 @@ async function abrirGatt(tipo) {
   const s = S[tipo], dev = s.dev, vez = ++s.vez, fc = tipo === "hr";
   // tentativa vencida (passou do prazo, ou o sensor foi esquecido no meio) nao pode marcar "conectado"
   const vale = () => { if (s.dev !== dev || s.vez !== vez) throw new Error("tentativa cancelada"); };
-  let srv = await dev.gatt.connect(); vale();
+  // Cada passo tem prazo proprio: em 23/12/2026 o T-Rex aceitou a ligacao e nunca
+  // respondeu a leitura dos servicos; o app ficou 90 min esperando, sem avisar.
+  const passo = async (p, nome) => {
+    try { return await comPrazo(p, PRAZO_PASSO); }
+    catch (e) { if (fc && e.message === "sem resposta") diagFc("sem resposta em " + PRAZO_PASSO / 1000 + " s: " + nome); throw e; }
+  };
+  let srv = await passo(dev.gatt.connect(), "ligação"); vale();
   if (fc) diagFc("ligado ao " + (dev.name || "sensor"));
   let svc;
-  try { svc = await srv.getPrimaryService(BLE[tipo].svc); }
+  try { svc = await passo(srv.getPrimaryService(BLE[tipo].svc), "serviço de FC"); }
   catch (e) {
     if (!fc) { try { srv.disconnect(); } catch {} throw e; }
     // O Android guarda a lista de servicos do relogio da hora do emparelhamento
@@ -287,28 +300,29 @@ async function abrirGatt(tipo) {
     diagFc("serviço de FC não veio na 1ª leitura; tentando de novo");
     try { srv.disconnect(); } catch {}
     await espera(1500); vale();
-    srv = await dev.gatt.connect(); vale();
+    srv = await passo(dev.gatt.connect(), "2ª ligação"); vale();
     let lista = [];
-    try { lista = (await srv.getPrimaryServices()).map((x) => x.uuid); } catch {}
+    try { lista = (await passo(srv.getPrimaryServices(), "lista de serviços")).map((x) => x.uuid); } catch {}
     vale();
     diagFc("serviços do relógio: " + (lista.length ? lista.map((u) => u.slice(4, 8)).join(", ") : "nenhum"));
-    try { svc = await srv.getPrimaryService(BLE[tipo].svc); }
+    try { svc = await passo(srv.getPrimaryService(BLE[tipo].svc), "serviço de FC (2ª)"); }
     catch {
       try { srv.disconnect(); } catch {}
       throw new Error(lista.includes(UUID_FC) ? "o relógio recusou a FC; desligue e ligue a transmissão e tente de novo"
+        : !lista.length ? "o relógio ligou mas não respondeu. Desligue e ligue a transmissão de frequência cardíaca no relógio (com o treino aberto) e toque em FC de novo"
         : "o relógio não está transmitindo FC. Ligue a transmissão de frequência cardíaca no relógio e tente de novo");
     }
   }
   vale();
-  const ch = await svc.getCharacteristic(BLE[tipo].ch);
+  const ch = await passo(svc.getCharacteristic(BLE[tipo].ch), "característica"); vale();
   ch.addEventListener("characteristicvaluechanged", fc ? aoFc : aoCsc);
-  await ch.startNotifications(); vale();
+  await passo(ch.startNotifications(), "pedido de leituras"); vale();
   s.conn = true; s.caiu = false;
   if (fc) { diagFc("pedido de leituras aceito"); vigiarLeituras(ch, dev, vez); }
   try {
-    const b = await srv.getPrimaryService("battery_service");
-    const bc = await b.getCharacteristic("battery_level");
-    s.bat = (await bc.readValue()).getUint8(0);
+    const b = await comPrazo(srv.getPrimaryService("battery_service"), 4000);
+    const bc = await comPrazo(b.getCharacteristic("battery_level"), 4000);
+    s.bat = (await comPrazo(bc.readValue(), 4000)).getUint8(0);
   } catch {}
   render();
 }
@@ -319,7 +333,7 @@ async function abrirGatt(tipo) {
  * sinal" e volta a tentar quando o pedal comecar ou o app voltar para a tela.
  * Cada tentativa tem prazo: o connect() do Bluetooth pode ficar pendurado sem
  * responder, e antes isso parava a fila em silencio. Quando volta, outro aviso. */
-const ESPERAS_REC = [2000, 5000, 10000, 20000], ESPERA_REC_PEDAL = 30000, PRAZO_GATT = 15000;
+const ESPERAS_REC = [2000, 5000, 10000, 20000], ESPERA_REC_PEDAL = 30000, PRAZO_GATT = 15000, PRAZO_PASSO = 6000, PRAZO_1A = 30000;
 
 function comPrazo(p, ms) {
   let tm;

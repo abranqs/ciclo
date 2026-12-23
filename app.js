@@ -10,7 +10,7 @@
  */
 "use strict";
 
-const VERSAO = "1.5.2";
+const VERSAO = "1.5.3";
 
 /* Pontos de extensao: rotas.js, treinos.js, sync.js e estrada.js se penduram aqui. */
 const EXT = { tick: [], volta: [], iniciar: [], encerrar: [], paginas: [], menu: [] };
@@ -272,7 +272,7 @@ async function conectar(tipo) {
 function diagFc(msg) {
   const d = S.hr.diag;
   d.push(new Date().toTimeString().slice(0, 8) + " " + msg);
-  if (d.length > 25) d.splice(0, d.length - 25);
+  if (d.length > 40) d.splice(0, d.length - 40);
   renderSensores();
 }
 const espera = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -314,11 +314,75 @@ async function abrirGatt(tipo) {
     }
   }
   vale();
-  const ch = await passo(svc.getCharacteristic(BLE[tipo].ch), "característica"); vale();
-  ch.addEventListener("characteristicvaluechanged", fc ? aoFc : aoCsc);
-  await passo(ch.startNotifications(), "pedido de leituras"); vale();
-  s.conn = true; s.caiu = false;
-  if (fc) { diagFc("pedido de leituras aceito"); vigiarLeituras(ch, dev, vez); }
+  let ch = await passo(svc.getCharacteristic(BLE[tipo].ch), "característica"); vale();
+  if (!fc) {
+    ch.addEventListener("characteristicvaluechanged", aoCsc);
+    await passo(ch.startNotifications(), "pedido de leituras"); vale();
+    s.conn = true; s.caiu = false;
+  } else {
+    // 1.5.3 (23/12/2026): depois de uma atualizacao do T-Rex, ele entrega o servico
+    // mas nao responde ao pedido de leituras. Tres caminhos, cada um anotado no diario:
+    // (1) pedido com espera longa; (2) derrubar, religar e pedir de novo; (3) consulta.
+    // Um pedido sem resposta deixa o Bluetooth do Chrome ocupado: por isso religa antes do proximo.
+    const descreve = async (c) => {
+      const p = c.properties || {};
+      let ds = "?";
+      try { ds = (await comPrazo(c.getDescriptors(), 4000)).map((d) => d.uuid.slice(4, 8)).join(",") || "nenhum"; }
+      catch (e) { ds = "não listou (" + (e.message || e) + ")"; }
+      diagFc("característica: " + ["notify", "indicate", "read"].filter((k) => p[k]).join("+") + " · descritores: " + ds);
+    };
+    const religar = async (nome) => {
+      try { srv.disconnect(); } catch {}
+      await espera(2500); vale();
+      srv = await passo(dev.gatt.connect(), nome); vale();
+      svc = await passo(srv.getPrimaryService(BLE.hr.svc), "serviço de FC (" + nome + ")"); vale();
+      ch = await passo(svc.getCharacteristic(BLE.hr.ch), "característica (" + nome + ")"); vale();
+    };
+    const pedir = async (nome) => {
+      ch.addEventListener("characteristicvaluechanged", aoFc);
+      try { await comPrazo(ch.startNotifications(), PRAZO_PEDIDO); vale(); diagFc(nome + ": aceito"); return true; }
+      catch (e) { vale(); diagFc(nome + ": " + (e.message === "sem resposta" ? "sem resposta em " + PRAZO_PEDIDO / 1000 + " s" : (e.message || e))); return false; }
+    };
+    const consultar = async () => {
+      try {
+        const v = await comPrazo(ch.readValue(), PRAZO_PASSO); vale();
+        diagFc("consulta: respondeu " + v.byteLength + " bytes");
+        return true;
+      } catch (e) { vale(); diagFc("consulta: " + (e.message || e)); return false; }
+    };
+    clearInterval(s.poll); s.poll = null;
+    let modo = null;
+    if (s.modo === "consulta") { if (await consultar()) modo = "consulta"; }
+    if (!modo) {
+      await descreve(ch); vale();
+      if (await pedir("1º pedido de leituras")) modo = "pedido";
+      else {
+        await religar("religação");
+        if (await pedir("2º pedido de leituras")) modo = "pedido";
+        else {
+          await religar("religação para consulta");
+          if (await consultar()) modo = "consulta";
+        }
+      }
+    }
+    if (!modo) {
+      try { srv.disconnect(); } catch {}
+      throw new Error("o relógio liga, mas não entrega a FC ao navegador (pedido e consulta falharam). O diário em Sensores mostra cada passo");
+    }
+    s.modo = modo; s.conn = true; s.caiu = false;
+    if (modo === "pedido") vigiarLeituras(ch, dev, vez);
+    else {
+      diagFc("lendo a FC por consulta, 1 vez por segundo");
+      let ocupado = false; const c = ch;
+      s.poll = setInterval(async () => {
+        if (s.dev !== dev || s.vez !== vez || !s.conn) { clearInterval(s.poll); s.poll = null; return; }
+        if (ocupado) return;
+        ocupado = true;
+        try { aoFc({ target: { value: await comPrazo(c.readValue(), 4000) } }); } catch {}
+        ocupado = false;
+      }, 1000);
+    }
+  }
   try {
     const b = await comPrazo(srv.getPrimaryService("battery_service"), 4000);
     const bc = await comPrazo(b.getCharacteristic("battery_level"), 4000);
@@ -333,7 +397,7 @@ async function abrirGatt(tipo) {
  * sinal" e volta a tentar quando o pedal comecar ou o app voltar para a tela.
  * Cada tentativa tem prazo: o connect() do Bluetooth pode ficar pendurado sem
  * responder, e antes isso parava a fila em silencio. Quando volta, outro aviso. */
-const ESPERAS_REC = [2000, 5000, 10000, 20000], ESPERA_REC_PEDAL = 30000, PRAZO_GATT = 15000, PRAZO_PASSO = 6000, PRAZO_1A = 30000;
+const ESPERAS_REC = [2000, 5000, 10000, 20000], ESPERA_REC_PEDAL = 30000, PRAZO_GATT = 15000, PRAZO_PASSO = 6000, PRAZO_PEDIDO = 12000, PRAZO_1A = 75000;
 
 function comPrazo(p, ms) {
   let tm;
@@ -345,7 +409,7 @@ function pararRec(tipo) { const s = S[tipo]; if (s.rec) clearTimeout(s.rec.tm); 
 function desconectou(tipo) {
   const s = S[tipo];
   s.conn = false;
-  if (tipo === "hr") { clearTimeout(s.cutuque); diagFc("conexão caiu"); }
+  if (tipo === "hr") { clearTimeout(s.cutuque); clearInterval(s.poll); s.poll = null; diagFc("conexão caiu"); }
   if (!s.want || s.rec) { render(); return; }       // ele mesmo desligou, ou ja esta reconectando: sem segundo aviso
   s.caiu = false;
   s.rec = { n: 0, tm: null };
@@ -401,7 +465,7 @@ function estadoSensor(tipo) {
 function esquecer(tipo) {
   const s = S[tipo];
   s.want = false; pararRec(tipo); s.vez++;
-  if (tipo === "hr") clearTimeout(s.cutuque);
+  if (tipo === "hr") { clearTimeout(s.cutuque); clearInterval(s.poll); s.poll = null; s.modo = null; }
   try { s.dev && s.dev.gatt.disconnect(); } catch {}
   s.dev = null; s.conn = false; s.bat = null; s.name = ""; s.caiu = false;
   render();

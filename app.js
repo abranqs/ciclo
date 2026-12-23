@@ -10,7 +10,7 @@
  */
 "use strict";
 
-const VERSAO = "1.5.3";
+const VERSAO = "1.5.4";
 
 /* Pontos de extensao: rotas.js, treinos.js, sync.js e estrada.js se penduram aqui. */
 const EXT = { tick: [], volta: [], iniciar: [], encerrar: [], paginas: [], menu: [] };
@@ -248,7 +248,10 @@ async function conectar(tipo) {
     pararRec(tipo);
     if (tipo === "hr") { S.hr.diag = []; S.hr.nLeit = 0; diagFc("escolhido: " + (dev.name || "sem nome")); }
     s.dev = dev; s.want = false; s.caiu = false; s.name = dev.name || "sensor";
-    dev.addEventListener("gattserverdisconnected", () => { if (s.dev === dev) desconectou(tipo); });
+    if (!dev._ouvindo) {                              // o mesmo relogio escolhido de novo nao ganha um segundo aviso de queda
+      dev._ouvindo = true;
+      dev.addEventListener("gattserverdisconnected", () => { if (S[tipo].dev === dev) desconectou(tipo); });
+    }
     await comPrazo(abrirGatt(tipo), PRAZO_1A);      // sem prazo, um relogio mudo deixava o app esperando o pedal inteiro
     s.want = true;            // so depois de conectar: falha na primeira conexao nao dispara reconexao
     toast(BLE[tipo].nome + " conectada: " + s.name);
@@ -331,17 +334,38 @@ async function abrirGatt(tipo) {
       catch (e) { ds = "não listou (" + (e.message || e) + ")"; }
       diagFc("característica: " + ["notify", "indicate", "read"].filter((k) => p[k]).join("+") + " · descritores: " + ds);
     };
-    const religar = async (nome) => {
+    // 1.5.4: o Strava le a FC deste relogio e o Chrome nao. O relogio pode ter mais de
+    // um servico de FC e o Chrome entrega sempre o primeiro: lista todos e tenta cada um.
+    // O 1o pedido espera 35 s (o Android desiste sozinho aos 30 e diz por que) e vale
+    // como aceito assim que um batimento chega, mesmo sem a resposta do relogio.
+    const candidatos = async () => {
+      const lista = [];
+      try {
+        const svcs = await comPrazo(srv.getPrimaryServices(BLE.hr.svc), PRAZO_PASSO);
+        for (const sv of svcs) {
+          try { (await comPrazo(sv.getCharacteristics(BLE.hr.ch), PRAZO_PASSO)).forEach((c) => lista.push(c)); } catch {}
+        }
+      } catch {}
+      return lista.length ? lista : [ch];
+    };
+    const religar = async (nome, i) => {
       try { srv.disconnect(); } catch {}
       await espera(2500); vale();
       srv = await passo(dev.gatt.connect(), nome); vale();
       svc = await passo(srv.getPrimaryService(BLE.hr.svc), "serviço de FC (" + nome + ")"); vale();
       ch = await passo(svc.getCharacteristic(BLE.hr.ch), "característica (" + nome + ")"); vale();
+      if (i) { const l = await candidatos(); vale(); if (l[i]) ch = l[i]; }
     };
-    const pedir = async (nome) => {
+    const pedir = async (nome, prazo) => {
+      const n0 = s.nLeit; let tm;
       ch.addEventListener("characteristicvaluechanged", aoFc);
-      try { await comPrazo(ch.startNotifications(), PRAZO_PEDIDO); vale(); diagFc(nome + ": aceito"); return true; }
-      catch (e) { vale(); diagFc(nome + ": " + (e.message === "sem resposta" ? "sem resposta em " + PRAZO_PEDIDO / 1000 + " s" : (e.message || e))); return false; }
+      const chegou = new Promise((res) => { tm = setInterval(() => { if (s.nLeit > n0) res("leitura"); }, 250); });
+      try {
+        const r = await comPrazo(Promise.race([ch.startNotifications().then(() => "aceito"), chegou]), prazo); vale();
+        diagFc(nome + (r === "leitura" ? ": o relógio não respondeu, mas os batimentos chegaram" : ": aceito"));
+        return true;
+      } catch (e) { vale(); diagFc(nome + ": " + (e.message === "sem resposta" ? "sem resposta em " + prazo / 1000 + " s" : (e.message || e))); return false; }
+      finally { clearInterval(tm); }
     };
     const consultar = async () => {
       try {
@@ -354,12 +378,17 @@ async function abrirGatt(tipo) {
     let modo = null;
     if (s.modo === "consulta") { if (await consultar()) modo = "consulta"; }
     if (!modo) {
-      await descreve(ch); vale();
-      if (await pedir("1º pedido de leituras")) modo = "pedido";
-      else {
-        await religar("religação");
-        if (await pedir("2º pedido de leituras")) modo = "pedido";
-        else {
+      const cands = await candidatos(); vale();
+      diagFc("características de FC no relógio: " + cands.length);
+      for (let i = 0; i < cands.length && !modo; i++) {
+        if (i) await religar("religação " + (i + 1), i); else ch = cands[0];
+        await descreve(ch); vale();
+        if (await pedir("pedido " + (i + 1) + "/" + cands.length, i ? PRAZO_PEDIDO : PRAZO_PEDIDO_1)) modo = "pedido";
+      }
+      if (!modo) {
+        await religar("religação final");
+        if (await pedir("último pedido", PRAZO_PEDIDO)) modo = "pedido";
+        else if (ch.properties && ch.properties.read) {
           await religar("religação para consulta");
           if (await consultar()) modo = "consulta";
         }
@@ -367,7 +396,7 @@ async function abrirGatt(tipo) {
     }
     if (!modo) {
       try { srv.disconnect(); } catch {}
-      throw new Error("o relógio liga, mas não entrega a FC ao navegador (pedido e consulta falharam). O diário em Sensores mostra cada passo");
+      throw new Error("o relógio liga, mas não entrega a FC ao navegador. O diário em Sensores mostra cada passo");
     }
     s.modo = modo; s.conn = true; s.caiu = false;
     if (modo === "pedido") vigiarLeituras(ch, dev, vez);
@@ -397,7 +426,7 @@ async function abrirGatt(tipo) {
  * sinal" e volta a tentar quando o pedal comecar ou o app voltar para a tela.
  * Cada tentativa tem prazo: o connect() do Bluetooth pode ficar pendurado sem
  * responder, e antes isso parava a fila em silencio. Quando volta, outro aviso. */
-const ESPERAS_REC = [2000, 5000, 10000, 20000], ESPERA_REC_PEDAL = 30000, PRAZO_GATT = 15000, PRAZO_PASSO = 6000, PRAZO_PEDIDO = 12000, PRAZO_1A = 75000;
+const ESPERAS_REC = [2000, 5000, 10000, 20000], ESPERA_REC_PEDAL = 30000, PRAZO_GATT = 15000, PRAZO_PASSO = 6000, PRAZO_PEDIDO = 12000, PRAZO_PEDIDO_1 = 35000, PRAZO_1A = 130000;
 
 function comPrazo(p, ms) {
   let tm;
